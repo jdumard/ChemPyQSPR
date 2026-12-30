@@ -106,6 +106,75 @@ def select_champion(cv_results: list[dict]) -> dict:
 
 
 # ----------------------------------------------------------------------
+# Candidate Models
+# ----------------------------------------------------------------------
+def build_model_configs(preprocessor, random_state: int = RANDOM_STATE) -> dict:
+    """
+    Builds the candidate pipelines and their hyperparameter grids.
+
+    Every candidate receives the same preprocessor, so that the four algorithms
+    are compared on an identical feature representation: scaled continuous
+    descriptors and variance-filtered Morgan fingerprint bits. Scaling is
+    neutral for tree-based models, while the variance filter must be applied to
+    all of them for the comparison to be meaningful.
+
+    Parameters
+    ----------
+    preprocessor  : ColumnTransformer -- Shared preprocessing step.
+    random_state  : int               -- Seed shared by every estimator.
+
+    Returns
+    -------
+    dict -- Model name mapped to its 'pipeline' and 'param_grid'.
+    """
+    estimators = {
+        "Ridge Regression": (
+            Ridge(random_state=random_state),
+            {"model__alpha": [0.01, 0.1, 1.0, 10.0, 50.0, 100.0]}
+        ),
+        "Support Vector Regressor (SVR)": (
+            SVR(kernel="rbf"),
+            {
+                "model__C": [10.0, 50.0, 100.0],
+                "model__epsilon": [0.1, 1.0, 2.0],
+                "model__gamma": ["scale", "auto"]
+            }
+        ),
+        "Random Forest": (
+            RandomForestRegressor(random_state=random_state, n_jobs=-1),
+            {
+                "model__n_estimators": [50, 100, 150],
+                "model__max_depth": [4, 5, 6],
+                "model__min_samples_split": [2, 3],
+                "model__min_samples_leaf": [1, 2],
+                "model__max_features": [0.6, 0.8, 1.0]
+            }
+        ),
+        "XGBoost": (
+            XGBRegressor(random_state=random_state, n_jobs=-1, verbosity=0),
+            {
+                "model__n_estimators": [100, 200, 300],
+                "model__max_depth": [3, 4, 5],
+                "model__learning_rate": [0.03, 0.05, 0.1],
+                "model__reg_lambda": [1.0, 3.0, 5.0],
+                "model__subsample": [0.7, 0.9]
+            }
+        )
+    }
+
+    return {
+        name: {
+            "pipeline": Pipeline([
+                ("preprocessor", preprocessor),
+                ("model", estimator)
+            ]),
+            "param_grid": param_grid
+        }
+        for name, (estimator, param_grid) in estimators.items()
+    }
+
+
+# ----------------------------------------------------------------------
 # Pipeline
 # ----------------------------------------------------------------------
 def main():
@@ -193,53 +262,8 @@ def main():
     # ------------------------------------------------------------------
     rkf = RepeatedKFold(n_splits=5, n_repeats=5, random_state=RANDOM_STATE)
 
-    # Estimators & Hyperparameter Grids
-    models_grid_config = {
-        "Ridge Regression": {
-            "pipeline": Pipeline([
-                ("preprocessor", preprocessor),
-                ("model", Ridge(random_state=RANDOM_STATE))
-            ]),
-            "param_grid": {
-                "model__alpha": [0.01, 0.1, 1.0, 10.0, 50.0, 100.0]
-            }
-        },
-        "Support Vector Regressor (SVR)": {
-            "pipeline": Pipeline([
-                ("preprocessor", preprocessor),
-                ("model", SVR(kernel="rbf"))
-            ]),
-            "param_grid": {
-                "model__C": [10.0, 50.0, 100.0],
-                "model__epsilon": [0.1, 1.0, 2.0],
-                "model__gamma": ["scale", "auto"]
-            }
-        },
-        "Random Forest": {
-            "pipeline": Pipeline([
-                ("model", RandomForestRegressor(random_state=RANDOM_STATE, n_jobs=-1))
-            ]),
-            "param_grid": {
-                "model__n_estimators": [50, 100, 150],
-                "model__max_depth": [4, 5, 6],
-                "model__min_samples_split": [2, 3],
-                "model__min_samples_leaf": [1, 2],
-                "model__max_features": [0.6, 0.8, 1.0]
-            }
-        },
-        "XGBoost": {
-            "pipeline": Pipeline([
-                ("model", XGBRegressor(random_state=RANDOM_STATE, n_jobs=-1, verbosity=0))
-            ]),
-            "param_grid": {
-                "model__n_estimators": [100, 200, 300],
-                "model__max_depth": [3, 4, 5],
-                "model__learning_rate": [0.03, 0.05, 0.1],
-                "model__reg_lambda": [1.0, 3.0, 5.0],
-                "model__subsample": [0.7, 0.9]
-            }
-        }
-    }
+    # Estimators & Hyperparameter Grids (identical preprocessing for all)
+    models_grid_config = build_model_configs(preprocessor, random_state=RANDOM_STATE)
 
     # ------------------------------------------------------------------
     # 5. Execute GridSearchCV on the Training Set (no test data involved)
@@ -247,6 +271,8 @@ def main():
     log.info("-" * 75)
     log.info("Starting GridSearchCV across models using Repeated 5-Fold (5 repeats)...")
     log.info("Hyperparameters and champion are selected by cross-validated MAE.")
+    log.info("All candidates share the same preprocessing: %d features before variance filtering.",
+             len(feature_cols))
     log.info("-" * 75)
 
     results = []
