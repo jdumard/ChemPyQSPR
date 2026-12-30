@@ -48,6 +48,10 @@ import seaborn as sns
 from rdkit import Chem
 from rdkit.Chem import Descriptors
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import data_split
+from data_split import partition_by_split
+
 warnings.filterwarnings("ignore")
 
 # Configure Terminal Logging
@@ -65,8 +69,11 @@ INPUT_FEATURIZED_CSV = "data/processed/featurized_dataset.csv"
 INPUT_FG_CSV         = "data/processed/cleaned_flash_point_database_fg.csv"
 RESIDUALS_CSV        = "data/processed/residual_analysis/cv_predictions_and_residuals.csv"
 
+SPLIT_DIR            = data_split.SPLIT_DIR
+
 OUTPUT_DIR           = "data/processed/curation_results"
 OUTPUT_FEATURIZED_CSV = "data/processed/featurized_dataset_curated.csv"
+OUTPUT_TEST_CSV       = "data/processed/featurized_dataset_test.csv"
 OUTPUT_FG_CSV         = "data/processed/cleaned_flash_point_database_curated_fg.csv"
 AUDIT_LOG_CSV         = os.path.join(OUTPUT_DIR, "excluded_outliers_audit.csv")
 SUMMARY_JSON          = os.path.join(OUTPUT_DIR, "curation_summary.json")
@@ -457,10 +464,19 @@ def run_outlier_curation_pipeline(
     input_fg_csv: str = INPUT_FG_CSV,
     output_featurized_csv: str = OUTPUT_FEATURIZED_CSV,
     output_fg_csv: str = OUTPUT_FG_CSV,
+    output_test_csv: str = OUTPUT_TEST_CSV,
+    residuals_csv: str = RESIDUALS_CSV,
+    split_dir: str = SPLIT_DIR,
     output_dir: str = OUTPUT_DIR
 ) -> tuple:
     """
     Main modular execution pipeline.
+
+    Chemical curation (stages 1 and 2) is applied to the training and the test
+    compounds alike, because a radical or a unit artifact is wrong wherever it
+    sits. The statistical filter (stage 3) is applied to the training set only:
+    it depends on model residuals, so using it on the test set would let the
+    model choose the compounds it is later judged on.
     """
     os.makedirs(output_dir, exist_ok=True)
     os.makedirs(os.path.dirname(output_featurized_csv), exist_ok=True)
@@ -474,42 +490,61 @@ def run_outlier_curation_pipeline(
     log.info("  * Stage 3 (Statistical Residual >%.1f sigma): %s", z_threshold, enable_statistical)
     log.info("=" * 75)
 
-    # Load initial dataset
-    df_current, df_fg = load_datasets(input_featurized_csv, input_fg_csv)
+    # Load initial dataset and split it before any curation decision
+    df_all, df_fg = load_datasets(input_featurized_csv, input_fg_csv)
+    df_current, df_test = partition_by_split(df_all, split_dir=split_dir)
+
     initial_count = len(df_current)
+    initial_test_count = len(df_test)
+
+    log.info("-" * 75)
+    log.info("Training compounds to curate : %d", initial_count)
+    log.info("Test compounds (chemical curation only) : %d", initial_test_count)
+    log.info("-" * 75)
 
     all_dropped_dfs = []
     stage_summaries = {}
 
-    # Stage 1: Radicals & Fragments
+    # Stage 1: Radicals & Fragments (training and test alike)
     if enable_radicals:
         df_current, dropped_s1 = filter_radical_and_fragment_species(df_current)
-        if not dropped_s1.empty:
-            all_dropped_dfs.append(dropped_s1)
+        df_test, dropped_s1_test = filter_radical_and_fragment_species(df_test)
+        for dropped in (dropped_s1, dropped_s1_test):
+            if not dropped.empty:
+                all_dropped_dfs.append(dropped)
         stage_summaries["Stage_1_Radicals_Fragments"] = {
             "enabled": True,
             "excluded_count": len(dropped_s1),
+            "excluded_count_test": len(dropped_s1_test),
             "remaining_count": len(df_current)
         }
     else:
         stage_summaries["Stage_1_Radicals_Fragments"] = {"enabled": False, "excluded_count": 0}
 
-    # Stage 2: Physicochemical & Unit Inconsistencies
+    # Stage 2: Physicochemical & Unit Inconsistencies (training and test alike)
     if enable_physchem:
         df_current, dropped_s2 = filter_physicochemical_inconsistencies(df_current)
-        if not dropped_s2.empty:
-            all_dropped_dfs.append(dropped_s2)
+        df_test, dropped_s2_test = filter_physicochemical_inconsistencies(df_test)
+        for dropped in (dropped_s2, dropped_s2_test):
+            if not dropped.empty:
+                all_dropped_dfs.append(dropped)
         stage_summaries["Stage_2_Physicochemical"] = {
             "enabled": True,
             "excluded_count": len(dropped_s2),
+            "excluded_count_test": len(dropped_s2_test),
             "remaining_count": len(df_current)
         }
     else:
         stage_summaries["Stage_2_Physicochemical"] = {"enabled": False, "excluded_count": 0}
 
-    # Stage 3: Statistical Residual Outliers (|z| > 3.0σ)
+    # Stage 3: Statistical Residual Outliers (|z| > 3.0σ) -- TRAINING SET ONLY
     if enable_statistical:
-        df_current, dropped_s3 = filter_statistical_residual_outliers(df_current, z_threshold=z_threshold)
+        log.info("Stage 3 is applied to the training set only; test compounds are left untouched.")
+        df_current, dropped_s3 = filter_statistical_residual_outliers(
+            df_current,
+            residuals_csv_path=residuals_csv,
+            z_threshold=z_threshold
+        )
         if not dropped_s3.empty:
             all_dropped_dfs.append(dropped_s3)
         stage_summaries["Stage_3_Statistical_Residuals"] = {
@@ -532,17 +567,24 @@ def run_outlier_curation_pipeline(
     final_count = len(df_current)
     retention_pct = (final_count / initial_count) * 100
 
-    # Align clean functional group dataset
+    # Align clean functional group dataset with every compound that survived
+    # chemical curation, training and test alike.
     if df_fg is not None:
         clean_smiles_set = set(df_current["smiles"].dropna().unique())
+        clean_smiles_set |= set(df_test["smiles"].dropna().unique())
         df_fg_clean = df_fg[df_fg["smiles"].isin(clean_smiles_set)].copy()
         df_fg_clean.to_csv(output_fg_csv, index=False)
         log.info("Saved curated functional groups CSV: %s (%d records)", output_fg_csv, len(df_fg_clean))
 
-    # Save curated featurized dataset
+    # Save curated training dataset
     df_current.to_csv(output_featurized_csv, index=False)
-    log.info("Saved curated featurized CSV       : %s (%d records x %d cols)",
+    log.info("Saved curated training CSV         : %s (%d records x %d cols)",
              output_featurized_csv, len(df_current), df_current.shape[1])
+
+    # Save the held-out test dataset (chemical curation only)
+    df_test.to_csv(output_test_csv, index=False)
+    log.info("Saved held-out test CSV            : %s (%d records)",
+             output_test_csv, len(df_test))
 
     # Save audit log
     if not df_all_dropped.empty:
@@ -553,12 +595,16 @@ def run_outlier_curation_pipeline(
     summary_data = {
         "timestamp": datetime.now().isoformat(),
         "initial_compounds_count": initial_count,
+        "initial_test_compounds_count": initial_test_count,
+        "final_test_compounds_count": int(len(df_test)),
+        "statistical_filter_scope": "training set only",
         "final_curated_compounds_count": final_count,
         "total_excluded_count": total_excluded,
         "overall_retention_rate_pct": round(retention_pct, 2),
         "stages": stage_summaries,
         "output_files": {
             "curated_featurized_csv": output_featurized_csv,
+            "held_out_test_csv": output_test_csv,
             "curated_fg_csv": output_fg_csv,
             "audit_log_csv": AUDIT_LOG_CSV
         }
@@ -568,8 +614,11 @@ def run_outlier_curation_pipeline(
     log.info("Saved curation summary JSON        : %s", SUMMARY_JSON)
 
     # Generate comparison plots
+    # The "before" picture is the training set as it was, so that both sides of
+    # the comparison describe the same population.
     df_orig_all, _ = load_datasets(input_featurized_csv, input_fg_csv)
-    generate_curation_visualizations(df_orig_all, df_current, df_all_dropped, output_dir=output_dir)
+    df_orig_train, _ = partition_by_split(df_orig_all, split_dir=split_dir)
+    generate_curation_visualizations(df_orig_train, df_current, df_all_dropped, output_dir=output_dir)
 
     # Print Summary Report
     log.info("=" * 75)
@@ -628,7 +677,19 @@ def parse_args():
         "--output-csv",
         type=str,
         default=OUTPUT_FEATURIZED_CSV,
-        help=f"Path to save curated dataset. Default: {OUTPUT_FEATURIZED_CSV}"
+        help=f"Path to save the curated training dataset. Default: {OUTPUT_FEATURIZED_CSV}"
+    )
+    parser.add_argument(
+        "--output-test-csv",
+        type=str,
+        default=OUTPUT_TEST_CSV,
+        help=f"Path to save the held-out test dataset. Default: {OUTPUT_TEST_CSV}"
+    )
+    parser.add_argument(
+        "--split-dir",
+        type=str,
+        default=SPLIT_DIR,
+        help=f"Folder holding the canonical train/test split. Default: {SPLIT_DIR}"
     )
     return parser.parse_args()
 
@@ -641,7 +702,9 @@ def main():
         enable_statistical=not args.skip_statistical,
         z_threshold=args.z_threshold,
         input_featurized_csv=args.input_csv,
-        output_featurized_csv=args.output_csv
+        output_featurized_csv=args.output_csv,
+        output_test_csv=args.output_test_csv,
+        split_dir=args.split_dir
     )
 
 

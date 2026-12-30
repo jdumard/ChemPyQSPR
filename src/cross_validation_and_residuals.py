@@ -60,6 +60,10 @@ from sklearn.svm import SVR
 from sklearn.linear_model import Ridge
 from xgboost import XGBRegressor
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import data_split
+from data_split import partition_by_split
+
 warnings.filterwarnings("ignore")
 
 # Configure Terminal Logging
@@ -75,6 +79,7 @@ log = logging.getLogger(__name__)
 # ----------------------------------------------------------------------
 INPUT_CSV   = "data/processed/featurized_dataset.csv"
 OUTPUT_DIR  = "data/processed/residual_analysis"
+SPLIT_DIR   = data_split.SPLIT_DIR
 RANDOM_STATE = 42
 DEFAULT_N_SPLITS = 5
 
@@ -94,7 +99,10 @@ plt.rcParams.update({
 # Section 1 -- Data Loading & Feature Preparation
 # ======================================================================
 
-def load_and_prepare_data(input_csv: str = INPUT_CSV) -> tuple:
+def load_and_prepare_data(
+    input_csv: str = INPUT_CSV,
+    split_dir: str | None = SPLIT_DIR
+) -> tuple:
     """
     Loads featurized dataset and extracts feature matrix X, target y,
     continuous/fingerprint column partitions, and compound metadata.
@@ -113,6 +121,14 @@ def load_and_prepare_data(input_csv: str = INPUT_CSV) -> tuple:
 
     log.info("Loading featurized dataset from: %s", input_csv)
     df = pd.read_csv(input_csv)
+
+    # Residuals must never be computed on test compounds: restrict to the
+    # training side of the canonical split before anything else happens.
+    if split_dir is not None:
+        n_before = len(df)
+        df, _ = partition_by_split(df, split_dir=split_dir)
+        log.info("Restricted to the training split: %d of %d compounds.", len(df), n_before)
+        log.info("The test set takes no part in this residual analysis.")
 
     target_col = "flash_point"
     if target_col not in df.columns:
@@ -604,6 +620,12 @@ def parse_args():
         default=OUTPUT_DIR,
         help=f"Output folder for figures and CSVs. Default: {OUTPUT_DIR}"
     )
+    parser.add_argument(
+        "--split-dir",
+        type=str,
+        default=SPLIT_DIR,
+        help=f"Folder holding the canonical train/test split. Default: {SPLIT_DIR}"
+    )
     return parser.parse_args()
 
 
@@ -618,7 +640,10 @@ def main():
     log.info("=" * 75)
 
     # 1. Load Data
-    X, y, df_meta, continuous_cols, fingerprint_cols = load_and_prepare_data(args.input_csv)
+    X, y, df_meta, continuous_cols, fingerprint_cols = load_and_prepare_data(
+        args.input_csv,
+        split_dir=args.split_dir
+    )
 
     # 2. Build Model Pipeline
     pipeline, model_name = build_model_pipeline(

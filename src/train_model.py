@@ -27,7 +27,7 @@ from sklearn.compose import ColumnTransformer
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.feature_selection import VarianceThreshold
-from sklearn.model_selection import train_test_split, RepeatedKFold, GridSearchCV
+from sklearn.model_selection import RepeatedKFold, GridSearchCV
 from sklearn.metrics import r2_score, mean_absolute_error, root_mean_squared_error
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.linear_model import Ridge
@@ -47,10 +47,10 @@ log = logging.getLogger(__name__)
 # Parameters & Output Setup
 # ----------------------------------------------------------------------
 INPUT_CSV = "data/processed/featurized_dataset_curated.csv"
+TEST_CSV = "data/processed/featurized_dataset_test.csv"
 OUTPUT_DIR = "data/processed/model_results_reduced_curated"
 MODELS_DIR = "models"
 RANDOM_STATE = 42
-TEST_SIZE = 0.20
 
 # Scoring used by GridSearchCV. Hyperparameters are refitted on the metric
 # named by SELECTION_METRIC, which is also the metric that ranks the models.
@@ -191,8 +191,16 @@ def main():
         log.error("Input dataset '%s' not found. Aborting execution.", INPUT_CSV)
         sys.exit(1)
 
-    log.info("Loading feature dataset from: %s", INPUT_CSV)
+    if not os.path.exists(TEST_CSV):
+        log.error("Held-out test dataset '%s' not found.", TEST_CSV)
+        log.error("Run 'python src/data_split.py' and 'python src/remove_outliers.py' first.")
+        sys.exit(1)
+
+    log.info("Loading curated training set from: %s", INPUT_CSV)
     df = pd.read_csv(INPUT_CSV)
+
+    log.info("Loading held-out test set from   : %s", TEST_CSV)
+    df_test_raw = pd.read_csv(TEST_CSV)
 
     target_col = 'flash_point'
     if target_col not in df.columns:
@@ -209,8 +217,22 @@ def main():
 
     # Clean and extract numerical data
     df_clean = df[feature_cols + [target_col]].apply(pd.to_numeric, errors='coerce').dropna()
-    X = df_clean[feature_cols]
-    y = df_clean[target_col].values
+    X_train = df_clean[feature_cols]
+    y_train = df_clean[target_col].values
+
+    missing_in_test = [c for c in feature_cols + [target_col] if c not in df_test_raw.columns]
+    if missing_in_test:
+        log.error("The test set is missing %d expected column(s), e.g. %s.",
+                  len(missing_in_test), missing_in_test[:3])
+        sys.exit(1)
+
+    df_test_clean = df_test_raw[feature_cols + [target_col]].apply(pd.to_numeric, errors='coerce').dropna()
+    X_test = df_test_clean[feature_cols]
+    y_test = df_test_clean[target_col].values
+
+    # Kept for logging and for the variance-threshold report below
+    X = X_train
+    y = y_train
 
     # ------------------------------------------------------------------
     # 2. Identify Feature Subsets for Selective Preprocessing
@@ -219,7 +241,7 @@ def main():
     continuous_cols = [c for c in feature_cols if not c.startswith("fp_")]
     fingerprint_cols = [c for c in feature_cols if c.startswith("fp_")]
 
-    log.info("Dataset loaded successfully: N = %d valid compounds", len(df_clean))
+    log.info("Training set loaded successfully: N = %d valid compounds", len(df_clean))
     log.info("Target Variable : '%s' (Min: %.2f deg C | Mean: %.2f deg C | Max: %.2f deg C)",
              target_col, y.min(), y.mean(), y.max())
     log.info("Feature Breakdown : %d Continuous Descriptors | %d Morgan Fingerprint Bits",
@@ -245,17 +267,11 @@ def main():
     )
 
     # ------------------------------------------------------------------
-    # 3. Stratified Train / Test Split (80/20)
+    # 3. Train / Test Sets (split created once by src/data_split.py)
     # ------------------------------------------------------------------
-    # Stratify by Flash Point quartiles to ensure balanced distribution
-    bins = pd.qcut(y, q=4, labels=False, duplicates="drop")
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=TEST_SIZE, random_state=RANDOM_STATE, stratify=bins
-    )
-
-    log.info("Data split: %d samples for Training (80%%) | %d samples for Testing (20%%)",
+    log.info("Data split: %d training compounds | %d test compounds",
              len(y_train), len(y_test))
-    log.info("The test set is held out and will be evaluated once, after model selection.")
+    log.info("The split was fixed before curation; the test set is evaluated once, after model selection.")
 
     # ------------------------------------------------------------------
     # 4. Cross-Validation & Hyperparameter Grids Definition
@@ -369,7 +385,6 @@ def main():
     with open(metrics_json_path, "w", encoding="utf-8") as f:
         json.dump({
             "timestamp": datetime.now().isoformat(),
-            "n_samples": int(len(df_clean)),
             "n_continuous_features": int(len(continuous_cols)),
             "n_fingerprint_features": int(len(fingerprint_cols)),
             "n_train": int(len(y_train)),

@@ -28,9 +28,10 @@ Flash point is a crucial safety property indicating the lowest temperature at wh
 1. **ETL, Sanitization & Thermal Bounds Filter**: Merges raw datasets, resolves SMILES via PubChem REST API, converts units to °C, applies organic sanitization + temperature cutoff (-150 °C to 500 °C), and deduplicates using median canonical SMILES.
 2. **Structural Annotation**: Identifies main and secondary organic functional groups using RDKit SMARTS patterns.
 3. **Hybrid Featurization**: Combines 10 continuous RDKit descriptors (MW, LogP, TPSA, HBD, HBA, Rotatable Bonds, Aromatic Rings, Heavy Atoms, Molar Refractivity, Fraction CSP3) with 1024-bit Morgan Fingerprints (ECFP4, radius 2).
-4. **3-Stage Data Curation**: Removes radical/unstable species, flags thermodynamic unit conversion anomalies, and filters extreme residual outliers ($|z| > 3.0\sigma$) derived from Out-of-Fold (OOF) cross-validation.
-5. **Model Training & Artifact Generation**: Trains candidate models (Ridge, SVR, Random Forest, XGBoost) on the curated dataset with low-variance feature filtering (`VarianceThreshold`), exporting the final champion model artifacts.
-6. **Inference & Domain Validation**: Evaluates target compound applicability domain (PCA bounding box / convex envelope & inorganic flag) before executing predictions.
+4. **Canonical Train/Test Split**: Holds out 20% of the compounds, stratified by flash point quartiles, **before** any residual analysis or curation. The split is stored as SMILES lists and reused by every later step.
+5. **3-Stage Data Curation**: Removes radical/unstable species and flags thermodynamic unit conversion anomalies on both sides of the split, then filters extreme residual outliers ($|z| > 3.0\sigma$) **on the training set only**, since those residuals come from the model itself.
+6. **Model Training & Artifact Generation**: Trains candidate models (Ridge, SVR, Random Forest, XGBoost) on the curated training set, all sharing the same preprocessing. The champion is selected by cross-validated MAE; the held-out test set is evaluated once, afterwards.
+7. **Inference & Domain Validation**: Evaluates target compound applicability domain (PCA bounding box / convex envelope & inorganic flag) before executing predictions.
 
 ---
 
@@ -49,11 +50,12 @@ ChemPyQSPR/
 │   ├── collect_flash_points.py                # 1. ETL, PubChem query, temperature filter & deduplication
 │   ├── identify_funcional_groups.py           # 2. SMARTS functional group classification
 │   ├── feature_engineering.py                 # 3. Descriptor & Morgan fingerprint calculator
-│   ├── cross_validation_and_residuals.py      # 4. Out-of-Fold CV & residual distribution analysis
-│   ├── remove_outliers.py                     # 5. 3-stage chemical & statistical curation
-│   ├── train_model.py                         # 6. Champion model retraining on curated dataset & artifact export
-│   ├── inference.py                           # 7a. Full inference engine (CLI, Batch CSV, REPL)
-│   ├── predict_interactive.py                 # 7b. Dedicated interactive terminal REPL
+│   ├── data_split.py                          # 4. Canonical train/test split, created once and reused
+│   ├── cross_validation_and_residuals.py      # 5. Out-of-Fold CV & residual analysis (training set only)
+│   ├── remove_outliers.py                     # 6. 3-stage chemical & statistical curation
+│   ├── train_model.py                         # 7. Champion model training & artifact export
+│   ├── inference.py                           # 8a. Full inference engine (CLI, Batch CSV, REPL)
+│   ├── predict_interactive.py                 # 8b. Dedicated interactive terminal REPL
 │   └── analysis/                              # Optional EDA, benchmark & statistical analysis scripts
 │       ├── __init__.py
 │       ├── train_model_benchmark.py           # Initial grid search & benchmark on raw dataset
@@ -140,16 +142,24 @@ python src/feature_engineering.py
 - **Input**: `data/processed/cleaned_flash_point_database_fg.csv`
 - **Output**: `data/processed/featurized_dataset.csv`
 
-#### Step 4: Out-of-Fold Cross-Validation & Residual Analysis
-Generates Out-of-Fold (OOF) predictions on the featurized dataset to calculate residual statistics needed for outlier filtering.
+#### Step 4: Canonical Train / Test Split
+Holds out 20% of the compounds, stratified by flash point quartiles, before any curation or residual analysis. Run once and keep the result: every experiment stays comparable, and the test set never influences a modeling decision.
+```bash
+python src/data_split.py
+```
+- **Input**: `data/processed/featurized_dataset.csv`
+- **Outputs**: `data/processed/split/train_smiles.csv`, `test_smiles.csv`, `split_manifest.json`
+
+#### Step 5: Out-of-Fold Cross-Validation & Residual Analysis
+Generates Out-of-Fold (OOF) predictions **on the training set only**, producing the residual statistics used by the statistical curation filter.
 ```bash
 python src/cross_validation_and_residuals.py
 ```
-- **Input**: `data/processed/featurized_dataset.csv`
+- **Inputs**: `data/processed/featurized_dataset.csv`, `data/processed/split/`
 - **Output**: `data/processed/residual_analysis/cv_predictions_and_residuals.csv`
 
-#### Step 5: 3-Stage Data Curation & Outlier Removal
-Applies 3 decoupled filters: (1) Unstable species/radicals, (2) Thermodynamic unit/MW anomalies, and (3) $|z| > 3.0\sigma$ residual outliers from cross-validation.
+#### Step 6: 3-Stage Data Curation & Outlier Removal
+Applies 3 decoupled filters: (1) Unstable species/radicals, (2) Thermodynamic unit/MW anomalies, and (3) $|z| > 3.0\sigma$ residual outliers from cross-validation. Stages 1 and 2 run on training and test compounds alike; stage 3 runs on the training set only.
 ```bash
 python src/remove_outliers.py
 ```
@@ -157,17 +167,19 @@ python src/remove_outliers.py
   - `data/processed/featurized_dataset.csv`
   - `data/processed/cleaned_flash_point_database_fg.csv`
   - `data/processed/residual_analysis/cv_predictions_and_residuals.csv`
+  - `data/processed/split/`
 - **Outputs**:
-  - `data/processed/featurized_dataset_curated.csv`
+  - `data/processed/featurized_dataset_curated.csv` (training set, all stages)
+  - `data/processed/featurized_dataset_test.csv` (held-out test set, chemical stages only)
   - `data/processed/cleaned_flash_point_database_curated_fg.csv`
   - `data/processed/curation_results/`
 
-#### Step 6: Final Model Training & Artifact Generation
-Retrains model candidates (Ridge, SVR, RF, XGBoost) on the curated dataset, applies variance thresholding, and exports the final champion model artifacts.
+#### Step 7: Final Model Training & Artifact Generation
+Trains model candidates (Ridge, SVR, RF, XGBoost) on the curated training set, all through the same preprocessing. The champion is selected by cross-validated MAE, and only then evaluated once on the held-out test set.
 ```bash
 python src/train_model.py
 ```
-- **Input**: `data/processed/featurized_dataset_curated.csv`
+- **Inputs**: `data/processed/featurized_dataset_curated.csv`, `data/processed/featurized_dataset_test.csv`
 - **Outputs**:
   - Champion artifacts in `models/` (`best_model.pkl`, `feature_cols.pkl`, `scaler.pkl`)
   - `data/processed/model_results_reduced_curated/`
