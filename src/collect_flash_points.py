@@ -201,7 +201,16 @@ def _parse_annotation_fp(entry: dict) -> float | None:
 
 
 def get_pubchem_records() -> list[dict]:
-    """Queries global Flash Point annotations from PubChem API and extracts properties."""
+    """
+    Queries global Flash Point annotations from PubChem API and extracts properties.
+
+    Raises
+    ------
+    RuntimeError
+        If any annotation page or property batch cannot be retrieved, or if no
+        flash point annotation is parsed at all. Collection is interrupted
+        instead of silently producing an incomplete dataset.
+    """
     log.info("[PubChem] Querying global Flash Point annotations from PubChem API...")
     base_annot_url = f"{PUBCHEM_VIEW_BASE}/annotations/heading/JSON"
     params = {"heading_type": "Compound", "heading": "Flash Point"}
@@ -213,7 +222,9 @@ def get_pubchem_records() -> list[dict]:
             data = json.loads(resp.read().decode())
     except Exception as exc:
         log.error("[PubChem] Failed to connect to PubChem API: %s", exc)
-        return []
+        raise RuntimeError(
+            "PubChem annotation collection failed on page 1."
+        ) from exc
 
     total_pages = data.get("Annotations", {}).get("TotalPages", 1)
     log.info("[PubChem] Total annotation pages to scan: %d", total_pages)
@@ -229,8 +240,15 @@ def get_pubchem_records() -> list[dict]:
                 with urllib.request.urlopen(req, timeout=30) as resp:
                     data = json.loads(resp.read().decode())
                 time.sleep(0.15)
-            except Exception:
-                continue
+            except Exception as exc:
+                log.error(
+                    "[PubChem] Failed to retrieve annotation page %d of %d: %s",
+                    page, total_pages, exc
+                )
+                raise RuntimeError(
+                    f"PubChem annotation collection failed on page {page} "
+                    f"of {total_pages}."
+                ) from exc
 
         for entry in data.get("Annotations", {}).get("Annotation", []):
             cids = entry.get("LinkedRecords", {}).get("CID", [])
@@ -242,7 +260,14 @@ def get_pubchem_records() -> list[dict]:
 
     log.info("[PubChem] Unique CIDs with experimental Flash Point: %d", len(cid_fp))
     if not cid_fp:
-        return []
+        log.error(
+            "[PubChem] No flash point annotations were parsed from %d page(s).",
+            total_pages
+        )
+        raise RuntimeError(
+            "No valid flash point annotations were retrieved from PubChem. "
+            "Collection cannot continue."
+        )
 
     # 2. Batch property lookup via POST
     all_cids = list(cid_fp.keys())
@@ -250,7 +275,7 @@ def get_pubchem_records() -> list[dict]:
     records: list[dict] = []
     prop_url = f"{PUBCHEM_REST_BASE}/compound/cid/property/CanonicalSMILES,ConnectivitySMILES,IsomericSMILES,IUPACName,Title/JSON"
 
-    for chunk in chunks:
+    for batch_index, chunk in enumerate(chunks, start=1):
         post_data = urllib.parse.urlencode({"cid": ",".join(map(str, chunk))}).encode("utf-8")
         try:
             req = urllib.request.Request(prop_url, data=post_data, headers=PUBCHEM_HEADERS)
@@ -258,8 +283,25 @@ def get_pubchem_records() -> list[dict]:
                 prop_data = json.loads(resp.read().decode())
                 props = prop_data.get("PropertyTable", {}).get("Properties", [])
             time.sleep(0.2)
-        except Exception:
-            continue
+        except Exception as exc:
+            log.error(
+                "[PubChem] Failed to retrieve molecular properties for batch %d of %d: %s",
+                batch_index, len(chunks), exc
+            )
+            raise RuntimeError(
+                f"PubChem property lookup failed for batch {batch_index} "
+                f"of {len(chunks)}."
+            ) from exc
+
+        if not props:
+            log.error(
+                "[PubChem] Empty property response for batch %d of %d.",
+                batch_index, len(chunks)
+            )
+            raise RuntimeError(
+                f"PubChem returned no molecular properties for batch "
+                f"{batch_index}/{len(chunks)}."
+            )
 
         for p in props:
             cid = p.get("CID")

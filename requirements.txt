@@ -12,3 +12,6 @@ xgboost>=3.3
 
 # ---- Analysis (SHAP feature importance) ----
 shap>=0.46
+
+# ---- Testing ----
+pytest>=8.4
